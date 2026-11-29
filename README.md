@@ -1,18 +1,20 @@
-# EDR Agent - gửi Sysmon logs lên XDR
+# EDR Agent - gửi endpoint telemetry lên XDR
 
-Agent cũng poll `GET /api/agent/commands` bằng cùng thông tin xác thực. Lệnh chỉ
-được phát sau khi admin khác người tạo đã duyệt. Agent có thể dừng PID, thêm luật
-Windows Firewall để chặn IP hai chiều, cô lập host bằng firewall (vẫn cho phép
-địa chỉ XDR) và khôi phục firewall bằng yêu cầu riêng. Chạy PowerShell/agent với
-quyền Administrator để firewall và kết thúc process hoạt động. Chỉ thử trong VM/lab.
+Agent hỗ trợ Windows (Sysmon/Event Log) và Ubuntu/Linux (auditd, auth log, Apache
+access/error log). Agent cũng poll `GET /api/agent/commands` bằng cùng thông tin
+xác thực. Lệnh chỉ được phát sau khi admin khác người tạo đã duyệt. Trên Ubuntu,
+agent có thể dừng PID, dùng nftables chặn IP, cô lập host và khôi phục luật cô lập.
+Các thao tác phản hồi cần quyền root; chỉ thử trong VM/lab và kiểm tra allowlist
+trước khi yêu cầu cô lập máy.
 
 Agent đọc sự kiện từ `Microsoft-Windows-Sysmon/Operational`, ghi event bền vững vào `spool.jsonl`, rồi gửi theo batch tới API XDR `POST /api/events/batch`. Bookmark chỉ tiến sau khi event đã được ghi xuống spool. XDR lưu event vào SQLite; cảnh báo chỉ được tạo nếu event khớp rule đã cấu hình.
 
 ## Điều kiện
 
-- Máy EDR chạy Windows và đã cài Sysmon, bật Sysmon Event Log.
+- Máy EDR chạy Windows có Sysmon, hoặc Ubuntu 22.04 có auditd, rsyslog/auth log,
+  Apache và nftables (nftables chỉ cần cho các lệnh phản hồi Linux).
 - Máy XDR chạy ứng dụng trong thư mục `XDR` và cho phép máy EDR truy cập TCP port `8000`.
-- Python 3.11 trở lên trên máy EDR; dùng PowerShell quyền Administrator khi cài Sysmon/đọc log nếu cần.
+- Python 3.10 trở lên trên máy EDR; Windows cần quyền phù hợp để đọc Sysmon.
 
 ## 1. Khởi chạy XDR
 
@@ -101,6 +103,59 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/hosts"
 
 Event được lưu với `source: edr`, tên máy ở `host_id`, và dữ liệu Sysmon gốc trong `raw`. Các event Sysmon thông thường được lưu để giám sát; chúng không tự tạo alert nếu chưa có detection rule phù hợp.
 
+## Chạy agent trên Ubuntu 22.04 với Apache
+
+Trên Ubuntu, cài các thành phần log cần thiết:
+
+```bash
+sudo apt update
+sudo apt install python3 python3-venv auditd audispd-plugins rsyslog nftables
+sudo systemctl enable --now auditd rsyslog
+```
+
+Thêm rule auditd để ghi tiến trình mới và thay đổi nội dung web/config Apache:
+
+```bash
+sudo tee /etc/audit/rules.d/edr.rules >/dev/null <<'EOF'
+-a always,exit -F arch=b64 -S execve,execveat -k edr_exec
+-w /etc/apache2 -p wa -k edr_apache
+-w /var/www -p wa -k edr_webroot
+EOF
+sudo augenrules --load
+```
+
+Trên máy Ubuntu có kiến trúc khác `x86_64`, thay `arch=b64` bằng kiến trúc audit phù hợp. Hãy xác nhận `/var/log/audit/audit.log`, `/var/log/auth.log` và Apache logs tồn tại; nếu hệ thống chỉ ghi auth vào journald, cần bật rsyslog hoặc cấu hình đường dẫn log khác trong YAML.
+
+Tạo virtualenv và cấu hình agent:
+
+```bash
+cd /opt/EDR
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+cp config.example.yaml config.yaml
+```
+
+Trong `config.yaml`, giữ các đường dẫn Ubuntu mặc định dưới `collector.linux.logs`, đặt URL XDR thật, và đặt `response.linux.isolation_allowlist` thành địa chỉ IP/CIDR quản trị đáng tin cậy, ví dụ:
+
+```yaml
+response:
+  poll_interval: 5
+  linux:
+    isolation_allowlist: ["198.51.100.25/32"] # thay bằng IP quản trị thật
+```
+
+Không để allowlist mẫu trong môi trường thật. Lệnh cô lập sẽ chặn traffic còn lại trên host; agent chỉ cho phép loopback, kết nối đã thiết lập, allowlist và kết nối tới XDR. Khôi phục bằng lệnh restore từ XDR. Lệnh block IP/isolate cần `nftables`; kill process cần quyền root.
+
+Chạy thử agent (nên chuyển source code vào thư mục chỉ root sửa được vì agent chạy với quyền root):
+
+```bash
+sudo env XDR_AGENT_KEY='your-agent-key' /opt/EDR/.venv/bin/python \
+  /opt/EDR/edr_agent.py --config /opt/EDR/config.yaml
+```
+
+Linux events được gửi với `source: linux` ở raw event và được XDR chuẩn hóa vào cùng inventory `source: edr`. `web_access`, `web_error`, `authentication_failure`, `process_create` và `file_activity` là các event type ban đầu; để tạo alert, thêm detection rule phù hợp trong XDR.
+
 ## Lọc event trước khi gửi
 
 Agent áp dụng `filters` trong `config.yaml` trước khi đưa event vào hàng đợi XDR. Mặc định, nội dung event giống hệt nhau trên cùng máy trong vòng 10 giây chỉ gửi một lần; các rule loại trừ khác đang để trống để tránh bỏ mất telemetry quan trọng. Ví dụ:
@@ -129,8 +184,10 @@ filters:
 | `Connection refused` hoặc timeout | Kiểm tra XDR đang chạy, URL/IP, TCP 8000 và firewall. |
 | HTTP `401` | Đảm bảo `agent_key` và `XDR_AGENT_KEY` giống nhau. |
 | HTTP `503` | XDR chưa được khởi chạy với biến môi trường `XDR_AGENT_KEY`. |
-| Không thấy event | Kiểm tra Sysmon có ghi event mới trong Event Viewer → Applications and Services Logs → Microsoft → Windows → Sysmon → Operational. |
-| Thiếu `win32evtlog` | Kích hoạt virtualenv EDR rồi cài lại requirements; đảm bảo đang chạy trên Windows. |
+| Không thấy event Windows | Kiểm tra Sysmon có ghi event mới trong Event Viewer → Applications and Services Logs → Microsoft → Windows → Sysmon → Operational. |
+| Không thấy event Ubuntu | Kiểm tra agent có quyền đọc các file log; chạy `sudo ausearch -k edr_exec`, xác nhận log Apache/auth tồn tại và đường dẫn khớp YAML. |
+| `nft command not found` | Cài `nftables`; các lệnh phản hồi Linux cần quyền root. |
+| Thiếu `win32evtlog` | Kích hoạt virtualenv EDR rồi cài lại requirements; chỉ cần trên Windows. |
 
 Khi XDR tạm thời không truy cập được, event vẫn được ghi và đồng bộ xuống `spool.jsonl`; agent tự gửi lại khi kết nối được. `sender.max_spool_mb` mặc định là `1024`. Khi spool đầy, agent dừng thay vì tiến bookmark qua event chưa lưu; giải phóng dung lượng rồi khởi động lại để đọc tiếp. Dừng agent bằng `Ctrl+C` để thử gửi phần queue còn lại.
 

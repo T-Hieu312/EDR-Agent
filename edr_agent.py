@@ -1,11 +1,4 @@
-"""
-edr_agent.py — Điểm chạy chính của EDR Agent (TV1 - Nhóm A19).
-
-Luồng: Sysmon Event Log --(collector)--> chuẩn hóa JSON --(sender)--> XDR server.
-Chạy liên tục, chịu được lỗi kết nối, resume sau khi restart nhờ bookmark.
-
-Chạy:  python edr_agent.py --config config.yaml
-"""
+"""Cross-platform EDR agent entry point."""
 import argparse
 import logging
 import os
@@ -18,6 +11,7 @@ import yaml
 
 from sender import Sender
 from sysmon_collector import SysmonCollector
+from linux_collector import LinuxLogCollector
 from event_filter import EventFilter
 from response_worker import ResponseWorker
 
@@ -48,10 +42,6 @@ def main():
     setup_logging(cfg.get("logging", {}))
     log = logging.getLogger("edr.main")
 
-    if platform.system() != "Windows":
-        log.error("EDR Agent chỉ chạy trên Windows (cần Sysmon + Event Log).")
-        sys.exit(1)
-
     agent_id = cfg["agent"].get("agent_id") or socket.gethostname()
     log.info("Khởi động EDR Agent | agent_id=%s", agent_id)
 
@@ -72,15 +62,30 @@ def main():
     response_worker = ResponseWorker(
         ingest_url=s["url"], agent_id=agent_id, agent_key=agent_key,
         host_id=socket.gethostname(), interval=cfg.get("response", {}).get("poll_interval", 5),
+        linux_isolation_allowlist=cfg.get("response", {}).get("linux", {}).get("isolation_allowlist", []),
     )
     response_worker.start()
 
     c = cfg["collector"]
     event_filter = EventFilter(cfg.get("filters", {}))
-    collector = SysmonCollector(
-        channel=c["channel"], event_ids=c["event_ids"],
-        bookmark_file=st["bookmark_file"], poll_interval=c["poll_interval"],
-    )
+    operating_system = platform.system()
+    if operating_system == "Windows":
+        collector = SysmonCollector(
+            channel=c["channel"], event_ids=c["event_ids"],
+            bookmark_file=st["bookmark_file"], poll_interval=c["poll_interval"],
+        )
+    elif operating_system == "Linux":
+        linux = c.get("linux", {})
+        collector = LinuxLogCollector(
+            logs=linux.get("logs", {}),
+            cursor_file=st.get("linux_cursor_file", "linux-cursor.json"),
+            poll_interval=linux.get("poll_interval", c.get("poll_interval", 1)),
+        )
+    else:
+        log.error("Unsupported operating system: %s", operating_system)
+        sender.stop()
+        response_worker.stop()
+        sys.exit(1)
 
     # Thoát êm khi Ctrl+C
     def _graceful(_sig, _frm):

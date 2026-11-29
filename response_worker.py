@@ -12,10 +12,18 @@ log = logging.getLogger("edr.response")
 
 
 class ResponseWorker:
-    def __init__(self, ingest_url: str, agent_id: str, agent_key: str, host_id: str, interval: float = 5):
+    def __init__(
+        self,
+        ingest_url: str,
+        agent_id: str,
+        agent_key: str,
+        host_id: str,
+        interval: float = 5,
+        linux_isolation_allowlist: list[str] | None = None,
+    ):
         parsed = urlparse(ingest_url)
         self.base_url = f"{parsed.scheme}://{parsed.netloc}"
-        self.xdr_host = parsed.hostname or "127.0.0.1"
+        self.linux_isolation_allowlist = linux_isolation_allowlist or []
         self.agent_id, self.agent_key, self.host_id = agent_id, agent_key, host_id
         self.interval = max(2.0, float(interval))
         self.stop_event = threading.Event()
@@ -44,7 +52,11 @@ class ResponseWorker:
                 response.raise_for_status()
                 for command in response.json().get("commands", []):
                     try:
-                        detail = execute(command, self.xdr_host)
+                        detail = execute(
+                            command,
+                            self.base_url,
+                            self.linux_isolation_allowlist,
+                        )
                         success = True
                     except Exception as error:
                         detail = f"{type(error).__name__}: {error}"

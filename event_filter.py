@@ -78,6 +78,8 @@ class EventFilter:
                 "computer": event.get("computer"),
                 "data": data,
             }
+            if event.get("source") == "linux":
+                identity["record_id"] = event.get("record_id")
             fingerprint = hashlib.sha256(
                 json.dumps(identity, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
             ).hexdigest()

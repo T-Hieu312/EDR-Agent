@@ -1,8 +1,12 @@
-"""Execute explicitly approved XDR response commands on this Windows endpoint."""
+"""Dispatch explicitly approved XDR response commands to the current endpoint OS."""
 import ipaddress
+import platform
 import subprocess
+from urllib.parse import urlparse
 
 import psutil
+
+from linux_response_executor import execute as execute_linux
 
 
 def _powershell(script: str) -> None:
@@ -17,7 +21,7 @@ def _powershell(script: str) -> None:
         raise RuntimeError((completed.stderr or completed.stdout or "Windows Firewall command failed").strip())
 
 
-def execute(command: dict, xdr_host: str) -> str:
+def _execute_windows(command: dict, xdr_host: str) -> str:
     action, target = command["action"], command["target"]
     request_id = command["request_id"]
     rule_name = "DATN-XDR-" + request_id
@@ -72,3 +76,15 @@ def execute(command: dict, xdr_host: str) -> str:
         return f"Isolated host; outbound management access to XDR ({xdr_ip}) remains allowed"
 
     raise ValueError(f"Unsupported response action: {action}")
+
+
+def execute(
+    command: dict,
+    xdr_endpoint: str,
+    linux_isolation_allowlist: list[str] | None = None,
+) -> str:
+    if platform.system() == "Linux":
+        return execute_linux(command, xdr_endpoint, linux_isolation_allowlist)
+    if platform.system() == "Windows":
+        return _execute_windows(command, urlparse(xdr_endpoint).hostname or "127.0.0.1")
+    raise RuntimeError(f"Response actions are unsupported on {platform.system()}")
