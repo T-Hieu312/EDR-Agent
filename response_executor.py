@@ -37,12 +37,11 @@ def _execute_windows(command: dict, xdr_host: str) -> str:
 
     if action == "block_ip":
         address = str(ipaddress.ip_address(target["ip_address"]))
-        safe_ip = "[System.Net.IPAddress]::Parse('" + address + "')"
         _powershell(
             f"New-NetFirewallRule -DisplayName '{rule_name}' -Direction Outbound "
-            f"-Action Block -RemoteAddress {safe_ip} -Profile Any | Out-Null; "
+            f"-Action Block -RemoteAddress '{address}' -Profile Any | Out-Null; "
             f"New-NetFirewallRule -DisplayName '{rule_name}-in' -Direction Inbound "
-            f"-Action Block -RemoteAddress {safe_ip} -Profile Any | Out-Null"
+            f"-Action Block -RemoteAddress '{address}' -Profile Any | Out-Null"
         )
         return f"Blocked {address} inbound and outbound with Windows Firewall"
 
